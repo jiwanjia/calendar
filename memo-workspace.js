@@ -92,6 +92,22 @@ window.createMemoWorkspace = function ({ref, computed, nextTick, memos, topicOpt
       memoLinkTargetId.value = node ? node.topic_id : '';
       memoLinkNotice.value = node ? 'Linked. Pick another note to keep going.' : 'Link removed.';
       await nextTick();
+      // The directory slides in with a .4-.55s transition; measuring the target
+      // mid-transition puts the line on the wrong edge. Wait for it to settle.
+      const workspace = document.querySelector('.memo-workspace');
+      if (workspace) {
+        await new Promise(resolve => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            workspace.removeEventListener('transitionend', finish);
+            resolve();
+          };
+          workspace.addEventListener('transitionend', finish, { once: true });
+          setTimeout(finish, 650);
+        });
+      }
       refreshMemoLinkCurve();
       refreshTimeline();
     } catch (error) {
