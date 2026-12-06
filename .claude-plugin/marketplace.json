@@ -1,11 +1,12 @@
 {
   "name": "jiwanjia-calendar",
   "owner": { "name": "jiwanjia" },
+  "description": "Calm local-first calendar and memo tools for ADHD brains.",
   "plugins": [
     {
       "name": "calendar",
       "source": "./",
-      "description": "Calendar, memos and reminders for ADHD brains — local-first MCP tools plus a liquid-glass calendar page."
+      "description": "Calendar, memos and reminders for ADHD brains — local-first MCP tools, a liquid-glass calendar, and a memo workspace with timed reminders and Link topics."
     }
   ]
 }

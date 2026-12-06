@@ -1,8 +1,9 @@
 {
   "name": "calendar",
-  "version": "0.1.0",
-  "description": "Calendar, memos and reminders for ADHD brains. Local-first MCP tools (pure Python stdlib, your data never leaves your machine) plus a liquid-glass calendar page with iOS 26-style refraction.",
+  "version": "0.2.0",
+  "description": "Calendar, memos and reminders for ADHD brains. Local-first MCP tools (pure Python stdlib, your data never leaves your machine), a liquid-glass calendar page, and a memo workspace with timed reminders and Link topics.",
   "author": { "name": "jiwanjia" },
+  "icon": "background.jpg",
   "homepage": "https://github.com/jiwanjia/calendar",
   "repository": "https://github.com/jiwanjia/calendar",
   "license": "MIT",

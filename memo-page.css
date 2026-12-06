@@ -1,0 +1,181 @@
+/* Standalone page shell for the Memo workspace.
+   The memo cards, capsule, editor and Link view keep the home styling;
+   only the data plug is local. The home wallpaper stays home. */
+* { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { width: 100%; height: 100%; overflow: hidden; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Helvetica Neue", sans-serif;
+  background: #eef3f6; color: #253447;
+}
+button { cursor: pointer; border: none; background: none; font: inherit; color: inherit; }
+#app { width: 100%; max-width: none; height: 100dvh; max-height: none; margin: 0; border-radius: 0; box-shadow: none; display: flex; flex-direction: column; overflow: hidden; position: relative; }
+
+/* Pearl Tide variables */
+.pearl {
+  --pearl-bg: #eef3f6;
+  --pearl-text: #253447;
+  --pearl-text-soft: #5e7080;
+  --pearl-text-faint: #8a99a8;
+  --pearl-accent: #4c6378;
+  --pearl-accent-deep: #2c4056;
+  --pearl-hairline: rgba(120, 142, 165, .24);
+  --pearl-field-bg: rgba(255, 255, 255, .55);
+  --pearl-field-line: rgba(255, 255, 255, .7);
+  --pearl-card-bg: rgba(248, 251, 253, .65);
+  --pearl-card-line: rgba(150, 168, 182, .55);
+  --pearl-shadow: 0 10px 26px rgba(86, 104, 118, .10);
+  --pearl-scrim1: rgba(238, 243, 246, 1);
+  --pearl-scrim2: rgba(232, 240, 246, .7);
+  --font-en: "Cormorant Garamond", Georgia, serif;
+  --font-cn: "Noto Serif SC", "Songti SC", "STSong", "SimSun", serif;
+  --font-script: "Pinyon Script", "Cormorant Garamond", cursive;
+  font-family: var(--font-cn);
+  color: var(--pearl-text);
+}
+
+/* Quiet neutral wall (the home wallpaper stays home) */
+.wall { position: fixed; inset: 0; z-index: 0; pointer-events: none; overflow: hidden; }
+.wall-bg {
+  position: absolute; inset: 0;
+  background-image: url("background.jpg");
+  background-size: 100% 100%;
+  background-position: center;
+  background-repeat: no-repeat;
+  filter: saturate(.98) brightness(1.0);
+}
+.wall-scrim {
+  position: absolute; inset: 0; z-index: 2;
+  background:
+    linear-gradient(180deg, rgba(255,250,247,.72) 0%, rgba(255,250,247,.58) 28%, rgba(250,247,244,.46) 62%, rgba(246,241,236,.58) 100%);
+}
+.wall-glow {
+  position: absolute; inset: 0; z-index: 1; pointer-events: none;
+  background:
+    radial-gradient(ellipse 80% 50% at 30% 10%, rgba(255,220,210,.28) 0%, transparent 60%),
+    radial-gradient(ellipse 60% 40% at 70% 90%, rgba(230,200,190,.18) 0%, transparent 50%);
+}
+
+/* Pearl common components */
+.pearl .glass {
+  background: var(--pearl-field-bg); border: 1px solid var(--pearl-field-line);
+  box-shadow: var(--pearl-shadow), inset 0 1px 0 rgba(255,255,255,.7);
+  -webkit-backdrop-filter: blur(12px) saturate(1.15);
+  backdrop-filter: blur(12px) saturate(1.15);
+}
+@supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+  .pearl .glass { background: rgba(252,253,255,.88); }
+}
+.pearl .bar {
+  position: relative; z-index: 20; flex-shrink: 0;
+  display: flex; align-items: flex-start; gap: 6px;
+  padding: calc(6px + env(safe-area-inset-top, 0px)) 14px 4px;
+}
+.pearl .bar .icon {
+  width: 34px; height: 34px; display: grid; place-items: center; border-radius: 50%;
+  color: var(--pearl-text); font-size: 17px; transition: background .2s; flex-shrink: 0;
+}
+.pearl .bar .icon:active { background: var(--pearl-hairline); }
+.pearl .bar .icon svg { width: 20px; height: 20px; }
+.pearl .bar .grow { flex: 1; min-width: 0; }
+.pearl .top-label {
+  font-family: var(--font-en); font-size: 11px; font-weight: 500;
+  letter-spacing: .3em; line-height: 1.3; color: var(--pearl-text-faint); text-align: right;
+  flex-shrink: 0;
+}
+.pearl .top-label .rule { display: block; width: 24px; height: 1px; background: var(--pearl-hairline); margin: 4px 0 0 auto; }
+.pearl .wrap { position: relative; z-index: 3; padding: 0 14px 16px; }
+.pearl .hero { text-align: left; padding: 2px 0 6px; }
+.pearl .hero h1 {
+  font-family: var(--font-script); font-weight: 400; color: var(--pearl-text);
+  font-size: clamp(28px, 9vw, 40px); line-height: 1; margin: 0;
+}
+.pearl .hero .sub {
+  font-family: var(--font-en); font-style: italic; font-size: clamp(12px, 3.5vw, 15px);
+  color: var(--pearl-text-soft); margin-top: 0; letter-spacing: .01em;
+}
+.pearl .footer { text-align: center; padding: 30px 0 6px; }
+.pearl .footer h3 {
+  font-family: var(--font-script); font-weight: 400; font-size: 28px;
+  color: var(--pearl-text); margin: 0; line-height: 1;
+}
+.pearl .footer p {
+  font-family: var(--font-en); font-style: italic; font-size: 12.5px;
+  color: var(--pearl-text-faint); margin: 7px 0 0; letter-spacing: .04em;
+}
+.pearl .scroll-area {
+  flex: 1; overflow-y: auto; overflow-x: hidden;
+  -webkit-overflow-scrolling: touch; position: relative; z-index: 3;
+}
+
+/* Memo cards (base; the workspace stylesheet refines them) */
+.memo-view .memo-workspace .memo-card {
+  background: linear-gradient(135deg, rgba(255,255,255,.86), rgba(255,255,255,.64));
+}
+.memo-list { display: flex; flex-direction: column; gap: 10px; padding-bottom: 12px; }
+.memo-card { padding: 12px 14px; transition: all .2s; cursor: default; }
+.memo-card:hover { transform: translateY(-1px); }
+.memo-card.pinned { border-left: 3px solid var(--pearl-accent); }
+.memo-card .memo-head { display: flex; align-items: flex-start; gap: 5px; }
+.memo-card .pin-icon { font-size: 11px; flex-shrink: 0; margin-top: 1px; }
+.memo-card .memo-title { font-size: 14px; font-weight: 600; color: var(--pearl-text); flex: 1; line-height: 1.4; }
+.memo-card .memo-date { font-family: var(--font-en); font-size: 9.5px; color: var(--pearl-text-faint); flex-shrink: 0; }
+.memo-card .memo-body { font-size: 12.5px; color: var(--pearl-text-soft); margin-top: 5px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+.memo-card .memo-topic { display: inline-flex; margin-top: 6px; padding: 2px 7px; border-radius: 999px; background: var(--pearl-field-bg); color: var(--pearl-text-soft); font-size: 10px; }
+.memo-card .memo-outcome { margin-top: 6px; padding-left: 9px; border-left: 2px solid var(--pearl-accent); color: var(--pearl-text-soft); font-size: 11.5px; }
+.memo-card .memo-actions { display: flex; gap: 6px; margin-top: 6px; justify-content: flex-end; }
+.memo-card .memo-actions button { font-size: 10.5px; padding: 2px 8px; border-radius: 5px; transition: all .15s; }
+.memo-card .memo-actions .btn-pin { background: var(--pearl-field-bg); color: var(--pearl-text-faint); }
+.memo-card .memo-actions .btn-pin:hover,
+.memo-card .memo-actions .btn-pin.active { background: var(--pearl-accent); color: white; }
+.memo-card .memo-actions .btn-edit { background: var(--pearl-field-bg); color: var(--pearl-text-soft); }
+.memo-card .memo-actions .btn-edit:hover { background: var(--pearl-accent-deep); color: white; }
+.memo-card .memo-actions .btn-del { background: rgba(231,76,60,.12); color: #c0392b; }
+.memo-card .memo-actions .btn-del:hover { background: #c0392b; color: white; }
+.memo-empty { text-align: center; padding: 40px 0; color: var(--pearl-text-faint); font-family: var(--font-en); font-style: italic; }
+.memo-add-btn {
+  display: flex; align-items: center; justify-content: center; gap: 5px; width: 100%; padding: 10px;
+  border-radius: 10px; background: var(--pearl-field-bg); border: 1px dashed var(--pearl-hairline);
+  color: var(--pearl-text-soft); font-size: 12.5px; transition: all .2s; margin-bottom: 4px;
+}
+.memo-add-btn:hover { background: var(--pearl-accent); color: white; border-color: var(--pearl-accent); }
+.memo-done-section { margin-top: 10px; }
+.memo-done-toggle {
+  width: 100%; text-align: left; background: var(--pearl-card-bg); border: 1px solid var(--pearl-hairline);
+  border-radius: 10px; padding: 8px 12px; font-size: 12.5px; color: var(--pearl-text-soft);
+  cursor: pointer; margin-bottom: 8px; transition: border-color .2s;
+}
+.memo-done-toggle:hover { border-color: var(--pearl-accent); }
+
+/* The capsule base (memo-workspace.css scopes it to two categories) */
+.memory-memory-tabs {
+  display: flex; gap: 4px; padding: 5px;
+  border: 1px solid rgba(255,255,255,.18); border-radius: 999px;
+  background: rgba(15,12,16,.62); box-shadow: 0 10px 40px rgba(0,0,0,.24);
+  backdrop-filter: blur(18px);
+}
+
+/* Editor modal base (entry-editor.css layers the stationery on top) */
+.memo-modal {
+  position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center;
+  background: rgba(0,0,0,.3); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px);
+  padding: 20px; animation: fadeIn .15s ease;
+}
+.memo-modal .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
+.memo-modal .modal-actions button { padding: 7px 16px; border-radius: 8px; font-size: 12.5px; transition: all .15s; }
+.memo-modal .btn-cancel { background: var(--pearl-field-bg); color: var(--pearl-text-soft); }
+.memo-modal .btn-cancel:hover { background: var(--pearl-hairline); }
+.memo-modal .btn-confirm { background: var(--pearl-accent); color: white; font-weight: 600; }
+.memo-modal .btn-confirm:hover { background: var(--pearl-accent-deep); }
+.memo-modal .btn-confirm:disabled { opacity: .4; }
+@keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+
+.prop-badge {
+  font-size: 10px; text-transform: uppercase; letter-spacing: .5px;
+  padding: 2px 8px; border-radius: 20px; background: rgba(140,160,180,.15); color: var(--pearl-accent);
+}
+.appearance-error { color: #a84242 !important; }
+
+@media (min-width: 481px) {
+  .pearl .bar { padding-inline: clamp(20px, 4vw, 64px); }
+  .pearl .scroll-area > .wrap { padding-inline: clamp(24px, 4vw, 60px); }
+}

@@ -1,9 +1,16 @@
 # calendar — a calm calendar for ADHD brains 📅
 
-Local-first calendar + memo + reminder tools for Claude Code, plus a
-**liquid-glass calendar page** — real iOS 26-style refraction (Snell's law →
-`feDisplacementMap`), hand-drawn divider lines, and a soft today-glow.
-No cloud. No account. Your data lives in a JSON file on your machine.
+Local-first calendar + memo + reminder tools for Claude Code, plus two quiet pages:
+
+- a **liquid-glass calendar** with real iOS 26-style refraction (Snell's law →
+  `feDisplacementMap`), hand-drawn divider lines, and a soft today-glow;
+- a **memo workspace** with frosted note cards, pin / done / pause, timed and
+  repeating reminders, and a **Link topics** view that draws a line between a
+  note and its topic.
+
+No cloud. No account. Your data lives in JSON files on your machine.
+
+![Memo workspace](screenshot-memo.jpg)
 
 ## What's inside
 
@@ -11,13 +18,19 @@ No cloud. No account. Your data lives in a JSON file on your machine.
 |-------|--------------|
 | `mcp_server.py` | MCP tools (`calendar` / `memo` / `reminder`), pure Python stdlib |
 | `glass-calendar.html` | The pretty calendar page, opens in any Chromium browser |
-| `python mcp_server.py --serve` | Serves the page + your data locally and opens it for you |
+| `memo.html` | The memo workspace: cards, editor, Link topics |
+| `memo-workspace.js` / `memo-workspace.css` | Memo layout, jelly cards and the animated link line |
+| `background.jpg` | The default memo page background (replace it with your own) |
+| `python mcp_server.py --serve` | Serves both pages + your data locally |
+| `python mcp_server.py --watch` | Desktop alarm: quotes due memos and reminders out loud |
 | `skills/liquid-glass/SKILL.md` | Teaches Claude how to recreate the glass effect in any project |
 
 ## Install (as a Claude Code plugin)
 
 ```bash
 claude plugin install jiwanjia/calendar
+# or, on Claude Code 2.1.275+:
+# /plugin install calendar --marketplace jiwanjia/calendar
 ```
 
 Or clone the repo and ask Claude to add it:
@@ -33,29 +46,65 @@ claude mcp add calendar -- python mcp_server.py
 Just talk to Claude:
 
 ```
-calendar add 8月20日 14:30 看牙医 tag=health
+calendar add 8月20日 14:30 看牙医 category=health
 calendar list
 calendar month 2026-08
 
-memo add 买牛奶 后天超市买牛奶和鸡蛋
+memo add 买牛奶 — 下班路上买
+memo add 周五给妈妈打电话 remind_at="19:00" recurrence={"frequency":"weekly","weekdays":[4]}
 memo list
+memo update <id> title="..." content="..."
+memo toggle_pin <id>
+memo toggle_done <id>
+memo toggle_pause <id>
 
-reminder set 21:00 喝水  (then: python mcp_server.py --serve 打开页面，到点弹窗)
+reminder set 21:00 喝水
 ```
 
-Open the glass page anytime:
+Open the pages anytime:
 
 ```bash
 python mcp_server.py --serve
+# calendar -> http://127.0.0.1:8765/
+# memo     -> http://127.0.0.1:8765/memo.html
 ```
+
+Prefer an alarm without a browser tab?
+
+```bash
+python mcp_server.py --watch
+```
+
+`--watch` checks every 30 seconds and sends a desktop notification plus a
+sound when a memo or reminder is due. On macOS it uses Notification Center and
+`afplay`; on Windows a popup and a beep; on Linux `notify-send`.
+
+## Memo page
+
+The memo page keeps a whole note surface rather than a list:
+
+- **Life / Coding** capsule to switch between personal notes and dev tasks.
+- **Pin**, **done** (one occurrence) and **pause** (stop reminders) on every card.
+- **Timed reminders**: `remind_at` accepts `19:00` (today, or tomorrow if that
+  time has passed) or `2026-10-07 19:00`.
+- **Repeating reminders**: once / daily / weekly / monthly / yearly. A repeating
+  memo advances to its next occurrence when you complete it or when the alarm
+  fires.
+- **Link topics**: pick a note, then pick a topic in the right-hand directory;
+  a dashed line connects the two. Topics live in `topics.json` and are local to
+  the plugin. The default tree is `Life / Work / Fun` with a few children;
+  edit `~/.calendar-plugin/topics.json` to make it yours.
+- **Background**: `background.jpg` is the default; replace it with any image
+  you like. The page stretches it to fill the window.
 
 ## Where your data lives
 
-`~/.calendar-plugin/` — three plain JSON files:
+`~/.calendar-plugin/` — four plain JSON files:
 
 - `calendar.json` — `{"days": {"2026-08-20": [{"kind","icon","text",...}]}}`
 - `memos.json` — `{"memos": [...]}`
 - `reminders.json` — `{"reminders": [...]}`
+- `topics.json` — `{"topics": [{"topic_id","title","parent_id"}]}`
 
 Back them up by copying the folder. Delete the folder to start over.
 Nothing is ever sent anywhere.
@@ -80,7 +129,9 @@ Two traps we learned the hard way (documented in the code and in
 
 - The glass effect is Chromium-desktop only (`backdrop-filter: url(#)`);
   other browsers get the clean transparent layout.
-- AD(H)D-friendly by design: one calm page, colors stay quiet, badges are
+- `--watch` is the desktop alarm. The pages still work on their own: the
+  calendar page polls reminders, and the memo page is fully editable.
+- AD(H)D-friendly by design: one calm surface, colors stay quiet, badges are
   emoji, data is yours.
 
 MIT License.

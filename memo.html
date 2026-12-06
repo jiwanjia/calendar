@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>memo · quiet notes</title>
+<script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+<link rel="stylesheet" href="memo-page.css">
+<link rel="stylesheet" href="memo-workspace.css">
+<link rel="stylesheet" href="entry-editor.css">
+<link rel="stylesheet" href="entry-editor-stationery.css">
+<link rel="stylesheet" href="topic-tree-picker.css">
+<script src="topic-tree-picker.js"></script>
+<script src="memo-workspace.js"></script>
+<script src="memo-app.js" defer></script>
+</head>
+<body>
+<div id="app">
+  <div class="pearl memo-view" style="flex:1;display:flex;flex-direction:column;overflow:hidden;">
+    <div class="wall"><div class="wall-bg"></div><div class="wall-glow"></div><div class="wall-scrim"></div></div>
+    <div class="bar">
+      <button class="icon" @click="goCalendar" aria-label="Back to calendar">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+      </button>
+      <span class="grow"></span>
+      <div class="top-label">MEMO<br>NOTES<span class="rule"></span></div>
+    </div>
+    <div class="memo-workspace" :class="{'is-linking':memoLinkMode}" @scroll.capture="refreshMemoLinkCurve">
+      <div class="scroll-area memo-main" :inert="memoLinkBusy">
+        <div class="wrap">
+          <div class="hero" style="padding-top:4px;">
+            <h1>备忘录</h1>
+            <div class="sub">memories, gently kept.</div>
+          </div>
+
+          <div class="memo-category-row">
+            <nav class="memory-memory-tabs memo-category-tabs" :class="{'is-coding':memoCat==='dev'}" aria-label="Memo categories">
+              <span :class="{active:memoCat==='memo'}" aria-hidden="true">Life</span>
+              <span :class="{active:memoCat==='dev'}" aria-hidden="true">Coding</span>
+              <input type="range" min="0" max="1" step="1" :value="memoCat==='dev'?1:0" :aria-valuetext="memoCat==='dev'?'Coding':'Life'" aria-label="Memo category" @input="switchCategory($event)">
+            </nav>
+            <div class="memo-category-actions">
+              <button class="memo-link-toggle" @click="goCalendar">Calendar</button>
+              <button class="memo-link-toggle" :aria-pressed="memoLinkMode" :disabled="memoLinkBusy" @click="toggleMemoLinkMode">{{ memoLinkMode ? 'Done linking' : 'Link topics' }}</button>
+            </div>
+          </div>
+
+          <div v-if="memoLinkMode" class="memo-link-toolbar">
+            <span v-if="memoLinkMode" class="memo-link-status" role="status">{{ memoLinkBusy ? 'Saving link…' : 'Pick a note · pick a topic' }}</span>
+          </div>
+          <p v-if="memoLinkNotice" class="memo-link-status memo-link-success" role="status">{{ memoLinkNotice }}</p>
+          <p v-if="memoLinkError" class="appearance-error" role="alert">{{ memoLinkError }}</p>
+
+          <button class="memo-add-btn" @click="openMemoModal()">{{ memoCat==='dev' ? '＋ 新建开发任务' : '＋ 新建备忘录' }}</button>
+
+          <div class="memo-list">
+            <p v-if="memoStateError" class="appearance-error" role="alert">{{ memoStateError }}</p>
+            <div v-for="m in undoneMemos" :key="m.id" class="glass memo-card" :class="{pinned:m.pinned,'is-link-selected':memoLinkMode && memoLinkSelectedId===m.id}" :tabindex="memoLinkMode?0:null" :role="memoLinkMode?'button':null" @click="selectMemoLink(m)" @keydown.enter.self="selectMemoLink(m)">
+              <div class="memo-head">
+                <span v-if="m.pinned" class="pin-icon">📌</span>
+                <div class="memo-title">{{ m.title }}</div>
+                <span v-if="m.category==='dev'" class="prop-badge" style="font-size:9px;margin-left:4px;">🔧 开发</span>
+                <span v-if="m.remind_at" class="prop-badge" style="font-size:9px;margin-left:4px;">{{ m.recurrence?'🔁':'⏰' }}{{ m.remind_at.slice(5) }}{{ m.recurrence?' · '+recurrenceText(m.recurrence):'' }}</span>
+                <div class="memo-date">{{ m.updated_at }}</div>
+              </div>
+              <div class="memo-body">{{ m.content }}</div>
+              <span v-if="m.topic_id || m.topic_path" class="memo-topic">{{ memoTopicLabel(m) }}</span>
+              <div v-if="m.outcome" class="memo-outcome"><strong>Outcome</strong> · {{ m.outcome }}</div>
+              <div class="memo-actions" @click.stop>
+                <button class="btn-done" :disabled="memoStateBusy" @click="toggleDone(m.id, true)" title="完成本次">☑️</button>
+                <button class="btn-done" :disabled="memoStateBusy" @click="togglePaused(m.id, true)" title="挂起，暂停提醒">⏸️ 挂起</button>
+                <button class="btn-pin" :class="{active:m.pinned}" @click="togglePin(m.id)">📌</button>
+                <button class="btn-edit" @click="openMemoModal(m)">✏️ 编辑</button>
+                <button class="btn-del" @click="delMemo(m.id)">🗑️</button>
+              </div>
+            </div>
+
+            <div v-if="doneMemos.length" class="memo-done-section">
+              <button class="memo-done-toggle" @click="showDone=!showDone">
+                {{ showDone ? '▾' : '▸' }} 已完成 / 挂起 {{ doneMemos.length }} 条
+              </button>
+              <div v-show="showDone">
+                <div v-for="m in doneMemos" :key="m.id" class="glass memo-card done" :class="{pinned:m.pinned,'is-link-selected':memoLinkMode && memoLinkSelectedId===m.id}" :tabindex="memoLinkMode?0:null" :role="memoLinkMode?'button':null" @click="selectMemoLink(m)" @keydown.enter.self="selectMemoLink(m)">
+                  <div class="memo-head">
+                    <span v-if="m.pinned" class="pin-icon">📌</span>
+                    <div class="memo-title">{{ m.title }} <small>{{ m.paused ? '⏸️ 已挂起' : m.recurrence ? '✅ 本次已完成' : '✅ 已完成' }}</small></div>
+                    <span v-if="m.remind_at" class="prop-badge" style="font-size:9px;margin-left:4px;">{{ m.recurrence?'🔁':'⏰' }}{{ m.remind_at.slice(5) }}{{ m.recurrence?' · '+recurrenceText(m.recurrence):'' }}</span>
+                    <div class="memo-date">{{ m.updated_at }}</div>
+                  </div>
+                  <div class="memo-body">{{ m.content }}</div>
+                  <span v-if="m.topic_id || m.topic_path" class="memo-topic">{{ memoTopicLabel(m) }}</span>
+                  <div v-if="m.outcome" class="memo-outcome"><strong>Outcome</strong> · {{ m.outcome }}</div>
+                  <div class="memo-actions" @click.stop>
+                    <button class="btn-done" :disabled="memoStateBusy" @click="m.paused ? togglePaused(m.id, false) : toggleDone(m.id, false)" :title="m.paused ? '继续提醒' : '恢复正常'">↩️ {{ m.paused ? '继续' : '恢复' }}</button>
+                    <button v-if="!m.paused" class="btn-done" :disabled="memoStateBusy" @click="togglePaused(m.id, true)" title="挂起，暂停后续提醒">⏸️ 挂起</button>
+                    <button class="btn-pin" :class="{active:m.pinned}" @click="togglePin(m.id)">📌</button>
+                    <button class="btn-edit" @click="openMemoModal(m)">✏️ 编辑</button>
+                    <button class="btn-del" @click="delMemo(m.id)">🗑️</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="!filteredMemos.length" class="memo-empty">{{ memoCat==='dev' ? '暂无开发任务' : 'no memos yet' }}</div>
+          </div>
+
+          <div class="footer">
+            <h3>备忘录</h3>
+            <p>every note tells a story.</p>
+          </div>
+        </div>
+      </div>
+
+      <aside class="memo-directory" :aria-hidden="!memoLinkMode" :inert="!memoLinkMode">
+        <div class="memo-directory-shell">
+          <h2>Topics</h2>
+          <p>{{ memoLinkSelected ? 'Now linking: '+memoLinkSelected.title : 'Pick a note on the left, then a topic here.' }}</p>
+          <input v-model="memoLinkSearch" class="memo-directory-search" type="search" placeholder="Find a topic" aria-label="Find a topic" @input="memoLinkCurve=''">
+          <p v-if="memoTopicStatus==='unavailable'" role="alert">Topics could not be loaded. <button @click="loadMemoTopics">Try again</button></p>
+          <p v-else-if="memoTopicStatus!=='current'" role="status">Loading topics…</p>
+          <div v-else class="memo-topic-tree">
+            <div v-for="node in memoLinkNodes" :key="node.topic_id" class="memo-topic-row" :style="{'--topic-depth':memoLinkSearch?0:Math.max(0,node.depth ?? (node.path||[]).length-1)}">
+              <button v-if="memoTopicHasChildren(node)" class="memo-topic-expand" :aria-expanded="memoLinkExpanded.includes(node.topic_id)" :aria-label="'Expand '+node.title" @click="toggleMemoTopic(node)">{{ memoLinkExpanded.includes(node.topic_id)?'−':'+' }}</button>
+              <span v-else class="memo-topic-expand"></span>
+              <button class="memo-topic-link" :data-link-topic="node.topic_id" :class="{'is-linked':memoLinkSelected?.topic_id===node.topic_id}" :disabled="!memoLinkSelected || memoLinkBusy" :title="(node.path||[]).map(part=>part.title).join(' / ') || node.title" @click="linkMemoTopic(node)">{{ node.title }}</button>
+            </div>
+            <p v-if="!memoLinkNodes.length">No matching topics.</p>
+          </div>
+          <button v-if="memoLinkSelected?.topic_id" class="memo-unlink" :disabled="memoLinkBusy" @click="linkMemoTopic(null)">Remove this link</button>
+        </div>
+      </aside>
+      <svg v-if="memoLinkMode && memoLinkCurve" class="memo-link-canvas" aria-hidden="true"><path :d="memoLinkCurve"></path></svg>
+    </div>
+  </div>
+
+  <div v-if="memoModal" class="memo-modal entry-editor" @click.self="closeMemoModal" @keydown.esc="closeMemoModal">
+    <div class="entry-editor-frame">
+      <section class="memo-modal-box entry-editor-panel" role="dialog" aria-modal="true" aria-labelledby="memo-editor-title" tabindex="-1">
+        <header class="entry-editor-header">
+          <div><small>A LITTLE NOTE FOR LATER</small>
+            <h3 id="memo-editor-title">{{ memoEdit.id ? '编辑' : '新建' }}{{ memoForm.category==='dev' ? '开发任务' : '备忘录' }}</h3>
+            <p>先记下想做的事，再给它安排一个合适的时间。</p>
+          </div>
+          <button class="entry-editor-close" type="button" @click="closeMemoModal" aria-label="关闭备忘录编辑器">×</button>
+          <img class="entry-editor-clip" src="assets/entry-editor/cream-clip.png" alt="" aria-hidden="true" draggable="false">
+        </header>
+        <div class="entry-editor-body">
+          <div class="entry-editor-categories" role="group" aria-label="记录类型">
+            <button type="button" :aria-pressed="memoForm.category==='memo'" @click="memoForm.category='memo'">📝 备忘录</button>
+            <button type="button" :aria-pressed="memoForm.category==='dev'" @click="memoForm.category='dev'">🔧 开发清单</button>
+          </div>
+          <div class="entry-editor-columns">
+            <div class="entry-editor-writing">
+              <label class="entry-editor-field">标题
+                <input ref="memoTitleInp" data-editor-initial-focus v-model="memoForm.title" placeholder="这件事，叫什么名字？" @keydown.enter.prevent="saveMemo">
+              </label>
+              <div class="entry-editor-field"><span>Related topic <small>可选 · 连到本地 Topics 目录。</small></span>
+                <topic-tree-picker v-model="memoForm.topic_id" :nodes="memoTopicOptions" :disabled="memoTopicStatus!=='current'" empty-label="No related topic" aria-label="Choose a related topic"></topic-tree-picker>
+                <small v-if="memoTopicStatus==='unavailable'">Topics 暂时不可用；可以继续保存未关联的 Memo。</small>
+              </div>
+              <label class="entry-editor-field">内容 <small>可选 · 想法、步骤和小细节都可以放在这里。</small>
+                <span class="entry-editor-text-sheet">
+                  <img class="entry-editor-tape entry-editor-writing-tape" src="assets/entry-editor/cream-tape.png" alt="" aria-hidden="true" draggable="false">
+                  <textarea v-model="memoForm.content" placeholder="慢慢写，不用挤在一小格里…" rows="9"></textarea>
+                </span>
+              </label>
+              <label class="entry-editor-field">Outcome <small>可选 · 完成后留一句结果，方便以后接着做。</small>
+                <textarea v-model="memoForm.outcome" maxlength="1000" placeholder="例如：网络已恢复，可以继续安装 SSH。" rows="3"></textarea>
+              </label>
+            </div>
+            <aside class="entry-editor-reminders" aria-label="提醒设置">
+              <img class="entry-editor-tape entry-editor-reminder-tape" src="assets/entry-editor/cream-tape.png" alt="" aria-hidden="true" draggable="false">
+              <h4>⏰ 留一个提醒</h4>
+              <label class="entry-editor-field">提醒时间 <small>可选 · 留空就不提醒。</small>
+                <input v-model="memoForm.remind_at" placeholder="19:00" aria-describedby="memo-time-help">
+                <small id="memo-time-help">时间可写 19:00，指定日期可写 2026-10-07 19:00。</small>
+              </label>
+              <label class="entry-editor-field">重复频率
+                <select v-model="memoForm.recurrence.frequency">
+                  <option value="once">一次性</option><option value="daily">每天</option>
+                  <option value="weekly">每周</option><option value="monthly">每月</option><option value="yearly">每年</option>
+                </select>
+              </label>
+              <fieldset v-if="memoForm.recurrence.frequency==='weekly'" class="entry-editor-weekdays">
+                <legend>每周哪几天</legend>
+                <div><label v-for="(name,day) in ['一','二','三','四','五','六','日']" :key="day">
+                  <input type="checkbox" :value="day" v-model="memoForm.recurrence.weekdays">周{{ name }}
+                </label></div>
+              </fieldset>
+              <label v-if="memoForm.recurrence.frequency==='monthly'" class="entry-editor-field">每月几号
+                <input type="number" min="1" max="31" v-model.number="memoForm.recurrence.day">
+              </label>
+              <div v-if="memoForm.recurrence.frequency==='yearly'" class="entry-editor-date">
+                <label class="entry-editor-field">月份<input type="number" min="1" max="12" v-model.number="memoForm.recurrence.month"></label>
+                <label class="entry-editor-field">日期<input type="number" min="1" max="31" v-model.number="memoForm.recurrence.day"></label>
+              </div>
+            </aside>
+          </div>
+          <p v-if="memoSaveError" class="entry-editor-error" role="alert">{{ memoSaveError }}</p>
+        </div>
+        <footer class="entry-editor-footer">
+          <p>{{ memoForm.remind_at.trim() ? '提醒 · '+recurrenceText(memoForm.recurrence) : '只记录，暂不提醒' }}</p>
+          <div class="modal-actions">
+            <button class="btn-cancel" type="button" @click="closeMemoModal" :disabled="memoSaving">取消</button>
+            <button class="btn-confirm" type="button" @click="saveMemo" :disabled="memoSaving||!memoForm.title.trim()">
+              {{ memoSaving ? '保存中…' : (memoEdit.id ? '保存' : '创建') }}
+            </button>
+          </div>
+        </footer>
+      </section>
+    </div>
+  </div>
+</div>
+</body>
+</html>

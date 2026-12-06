@@ -10,13 +10,16 @@ Two run modes:
 """
 import json
 import os
+import subprocess
 import sys
 import time
 import threading
 import webbrowser
+from calendar import monthrange
 from datetime import datetime, timedelta
+from urllib.parse import parse_qs, urlsplit
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 # CALENDAR_DATA_DIR lets tests (and power users) point storage elsewhere.
 DATA_DIR = os.environ.get("CALENDAR_DATA_DIR") or os.path.join(os.path.expanduser("~"), ".calendar-plugin")
 
@@ -195,65 +198,480 @@ def cal_delete(args):
     return f"删掉 {removed} 条" if removed else "没找到匹配的事件。"
 
 
-def memo_add(args):
+# ── memo: recurrence + status (ported from the home memo tool) ─────────────
+FREQUENCIES = {"once", "daily", "weekly", "monthly", "yearly"}
+MEMO_CATEGORIES = {"memo", "dev"}
+
+
+def normalize_recurrence(value):
+    if value is None or value == "" or value == "once":
+        return None
+    if isinstance(value, str):
+        value = {"frequency": value}
+    if not isinstance(value, dict):
+        raise ValueError("recurrence must be an object")
+    frequency = value.get("frequency", "once")
+    if frequency not in FREQUENCIES:
+        raise ValueError("recurrence must be once/daily/weekly/monthly/yearly")
+    if frequency == "once":
+        return None
+    rule = {"frequency": frequency}
+    if frequency == "weekly":
+        weekdays = value.get("weekdays")
+        if not isinstance(weekdays, list) or not weekdays:
+            raise ValueError("weekly recurrence needs at least one weekday")
+        if any(type(day) is not int or day < 0 or day > 6 for day in weekdays):
+            raise ValueError("weekdays must be 0 (Monday) to 6 (Sunday)")
+        rule["weekdays"] = sorted(set(weekdays))
+    elif frequency == "monthly":
+        day = value.get("day")
+        if type(day) is not int or not 1 <= day <= 31:
+            raise ValueError("monthly day must be 1 to 31")
+        rule["day"] = day
+    elif frequency == "yearly":
+        month = value.get("month")
+        day = value.get("day")
+        if type(month) is not int or not 1 <= month <= 12:
+            raise ValueError("yearly month must be 1 to 12")
+        if type(day) is not int or not 1 <= day <= 31:
+            raise ValueError("yearly day must be 1 to 31")
+        if day > monthrange(2024, month)[1]:
+            raise ValueError("that month/day does not exist")
+        rule["month"] = month
+        rule["day"] = day
+    return rule
+
+
+def occurs_on(day, rule):
+    frequency = rule["frequency"]
+    if frequency == "daily":
+        return True
+    if frequency == "weekly":
+        return day.weekday() in rule["weekdays"]
+    if frequency == "monthly":
+        return day.day == rule["day"]
+    return day.month == rule["month"] and day.day == rule["day"]
+
+
+def next_occurrence(start_at, rule, after):
+    start = datetime.strptime(start_at, "%Y-%m-%d %H:%M")
+    day = max(start.date(), after.date())
+    for offset in range(366 * 5 + 1):
+        current = day + timedelta(days=offset)
+        if not occurs_on(current, rule):
+            continue
+        candidate = datetime.combine(current, start.time())
+        if candidate >= start and candidate > after:
+            return candidate
+    raise ValueError("no next occurrence within five years")
+
+
+def recurrence_label(rule):
+    if not rule:
+        return "once"
+    frequency = rule["frequency"]
+    if frequency == "daily":
+        return "daily"
+    if frequency == "weekly":
+        return "weekly"
+    if frequency == "monthly":
+        return f"monthly on {rule['day']}"
+    return f"yearly on {rule['month']}-{rule['day']}"
+
+
+def _norm_remind_at(raw):
+    if raw is None:
+        return None
+    raw = str(raw).strip()
+    if not raw:
+        return None
+    now = datetime.now()
+    try:
+        if len(raw) == 5:  # HH:MM
+            h, m = (int(x) for x in raw.split(":"))
+            dt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+            if dt <= now:
+                dt += timedelta(days=1)
+        else:
+            dt = datetime.strptime(raw, "%Y-%m-%d %H:%M")
+    except (ValueError, TypeError):
+        raise ValueError("remind_at must be HH:MM or YYYY-MM-DD HH:MM")
+    return dt.strftime("%Y-%m-%d %H:%M")
+
+
+def _apply_schedule(memo, remind_at, recurrence):
+    normalized = _norm_remind_at(remind_at)
+    rule = normalize_recurrence(recurrence)
+    if rule and not normalized:
+        raise ValueError("a repeating reminder needs a time")
+    current_start = memo.get("repeat_start_at", memo.get("remind_at"))
+    if normalized == current_start and rule == memo.get("recurrence"):
+        return
+    if not normalized:
+        for key in ("remind_at", "remind_status", "recurrence", "repeat_start_at",
+                    "last_fired_at", "completed_occurrence_at"):
+            memo.pop(key, None)
+        return
+    if rule:
+        next_at = next_occurrence(normalized, rule, datetime.now())
+        memo["repeat_start_at"] = normalized
+        memo["recurrence"] = rule
+        memo["remind_at"] = next_at.strftime("%Y-%m-%d %H:%M")
+    else:
+        memo.pop("recurrence", None)
+        memo.pop("repeat_start_at", None)
+        memo["remind_at"] = normalized
+    memo["remind_status"] = "pending"
+    memo.pop("last_fired_at", None)
+    memo.pop("completed_occurrence_at", None)
+
+
+def _memo_set_done(memo, done, now=None):
+    now = now or datetime.now()
+    if done and memo.get("done"):
+        return False
+    if done and memo.get("recurrence") and memo.get("remind_at"):
+        last_fired = memo.get("last_fired_at")
+        completed = memo.get("completed_occurrence_at", "")
+        target = last_fired if last_fired and last_fired > completed else memo["remind_at"]
+        start = memo.get("repeat_start_at", target)
+        after = max(now, datetime.strptime(target, "%Y-%m-%d %H:%M"))
+        memo["remind_at"] = next_occurrence(start, memo["recurrence"], after).strftime("%Y-%m-%d %H:%M")
+        memo["completed_occurrence_at"] = target
+        memo["remind_status"] = "pending"
+    memo["done"] = bool(done)
+    if not memo.get("recurrence"):
+        if done:
+            memo["completed_at"] = now.strftime("%Y-%m-%d %H:%M")
+        else:
+            memo.pop("completed_at", None)
+    if not done:
+        memo["paused"] = False
+    memo["updated_at"] = now.strftime("%Y-%m-%d %H:%M")
+    return True
+
+
+def _memo_set_paused(memo, paused, now=None):
+    now = now or datetime.now()
+    memo["paused"] = bool(paused)
+    if paused:
+        memo["last_paused_at"] = now.strftime("%Y-%m-%d %H:%M")
+    else:
+        memo["done"] = False
+        if memo.get("recurrence") and memo.get("remind_at"):
+            start = memo.get("repeat_start_at", memo["remind_at"])
+            memo["remind_at"] = next_occurrence(start, memo["recurrence"], now).strftime("%Y-%m-%d %H:%M")
+            memo["remind_status"] = "pending"
+    memo["updated_at"] = now.strftime("%Y-%m-%d %H:%M")
+
+
+def _memo_id():
+    return datetime.now().strftime("%Y%m%d%H%M%S") + os.urandom(2).hex()
+
+
+def _load_memos():
+    return _load("memos.json", {"memos": []}).get("memos", [])
+
+
+def _save_memos(memos):
+    _save("memos.json", {"memos": memos})
+
+
+def _find_memo(memos, memo_id):
+    for memo in memos:
+        if str(memo.get("id")) == str(memo_id):
+            return memo
+    return None
+
+
+def _memo_from_payload(args):
     title = (args.get("title") or "").strip()
     content = (args.get("content") or "").strip()
     if not title and not content:
         raise ValueError("title or content is required")
+    category = (args.get("category") or "memo").strip().lower()
+    if category not in MEMO_CATEGORIES:
+        category = "memo"
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    memo = {
+        "id": _memo_id(),
+        "title": title or content[:20],
+        "content": content,
+        "outcome": (args.get("outcome") or "").strip(),
+        "category": category,
+        "pinned": False,
+        "done": False,
+        "paused": False,
+        "created_at": now,
+        "updated_at": now,
+    }
     tag = (args.get("tag") or "").strip()
+    if tag:
+        memo["tag"] = tag
+    if args.get("topic_id"):
+        memo["topic_id"] = str(args["topic_id"])
+    _apply_schedule(memo, args.get("remind_at"), args.get("recurrence"))
+    return memo
+
+
+def memo_add(args):
+    memo = _memo_from_payload(args)
     with _lock:
-        data = _load("memos.json", {"memos": []})
-        data["memos"].append({
-            "id": len(data["memos"]) + 1,
-            "title": title or content[:20],
-            "content": content,
-            "tag": tag,
-            "done": False,
-            "created": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        })
-        _save("memos.json", data)
-    return f"已记：{_memo_icon} {title or content[:20]}"
+        memos = _load_memos()
+        memos.append(memo)
+        _save_memos(memos)
+    extra = f" ({memo['remind_at']}, {recurrence_label(memo.get('recurrence'))})" if memo.get("remind_at") else ""
+    return f"Saved memo: {memo['title']}{extra}"
+
+
+def memo_update(args):
+    memo_id = args.get("memo_id") or args.get("id")
+    if memo_id is None:
+        raise ValueError("memo_id is required")
+    with _lock:
+        memos = _load_memos()
+        memo = _find_memo(memos, memo_id)
+        if not memo:
+            raise ValueError(f"memo {memo_id} not found")
+        for key in ("title", "content", "outcome"):
+            if key in args and args[key] is not None:
+                memo[key] = str(args[key]).strip()
+        if "category" in args and args["category"] in MEMO_CATEGORIES:
+            memo["category"] = args["category"]
+        if "topic_id" in args:
+            if args["topic_id"]:
+                memo["topic_id"] = str(args["topic_id"])
+            else:
+                memo.pop("topic_id", None)
+        if "remind_at" in args or "recurrence" in args:
+            _apply_schedule(
+                memo,
+                args.get("remind_at", memo.get("repeat_start_at") or memo.get("remind_at")),
+                args.get("recurrence", memo.get("recurrence")),
+            )
+        memo["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+        _save_memos(memos)
+    return f"Updated memo: {memo['title']}"
 
 
 def memo_list(args):
-    with _lock:
-        memos = _load("memos.json", {"memos": []}).get("memos", [])
-    open_memos = [m for m in memos if not m["done"]]
+    memos = _load_memos()
+    category = args.get("category")
+    if category:
+        memos = [m for m in memos if (m.get("category") or "memo") == category]
     if not memos:
-        return "还没有备忘。"
+        return "No memos yet."
+    memos = sorted(memos, key=lambda m: (
+        bool(m.get("done") or m.get("paused")),
+        not bool(m.get("pinned")),
+        m.get("updated_at", ""),
+    ))
     lines = []
-    for m in open_memos + [m for m in memos if m["done"]]:
-        mark = "✅" if m["done"] else _memo_icon
-        tag = f" [{m['tag']}]" if m.get("tag") else ""
-        lines.append(f"{mark} #{m['id']}{tag} {m['title']}" + (f" — {m['content']}" if m["content"] else ""))
+    for m in memos:
+        mark = "☑" if m.get("done") else "⏸" if m.get("paused") else "•"
+        when = f" ⏰{m['remind_at']}" if m.get("remind_at") else ""
+        lines.append(f"{mark} #{m['id']} {m['title']}{when}" + (f" — {m['content']}" if m.get("content") else ""))
     return "\n".join(lines)
 
 
-def memo_done(args):
-    try:
-        mid = int(args.get("id"))
-    except (TypeError, ValueError):
-        raise ValueError("id is required")
+def memo_set_state(args, key):
+    memo_id = args.get("memo_id") or args.get("id")
+    if memo_id is None:
+        raise ValueError("memo_id is required")
     with _lock:
-        data = _load("memos.json", {"memos": []})
-        for m in data["memos"]:
-            if m["id"] == mid:
-                m["done"] = not m["done"]
-                _save("memos.json", data)
-                return f"#{mid} {'✅ 已完成' if m['done'] else '↩️ 恢复未完成'}"
-    return f"没找到 #{mid}。"
+        memos = _load_memos()
+        memo = _find_memo(memos, memo_id)
+        if not memo:
+            raise ValueError(f"memo {memo_id} not found")
+        if key == "pinned":
+            memo["pinned"] = not bool(memo.get("pinned"))
+        elif key == "done":
+            _memo_set_done(memo, not bool(memo.get("done")))
+        elif key == "paused":
+            _memo_set_paused(memo, not bool(memo.get("paused")))
+        memo["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+        _save_memos(memos)
+    return f"{memo['title']}: {key}={memo.get(key)}"
 
 
 def memo_delete(args):
-    try:
-        mid = int(args.get("id"))
-    except (TypeError, ValueError):
-        raise ValueError("id is required")
+    memo_id = args.get("memo_id") or args.get("id")
+    if memo_id is None:
+        raise ValueError("memo_id is required")
     with _lock:
-        data = _load("memos.json", {"memos": []})
-        data["memos"] = [m for m in data["memos"] if m["id"] != mid]
-        _save("memos.json", data)
-    return f"删掉 #{mid}。"
+        memos = _load_memos()
+        kept = [m for m in memos if str(m.get("id")) != str(memo_id)]
+        _save_memos(kept)
+    return f"Deleted memo {memo_id}."
+
+
+# ── local topics for the memo Link view ────────────────────────────────────
+DEFAULT_TOPICS = [
+    {"topic_id": "life", "title": "Life", "parent_id": None},
+    {"topic_id": "life-home", "title": "Home", "parent_id": "life"},
+    {"topic_id": "life-health", "title": "Health", "parent_id": "life"},
+    {"topic_id": "life-people", "title": "People", "parent_id": "life"},
+    {"topic_id": "work", "title": "Work", "parent_id": None},
+    {"topic_id": "work-projects", "title": "Projects", "parent_id": "work"},
+    {"topic_id": "work-learning", "title": "Learning", "parent_id": "work"},
+    {"topic_id": "fun", "title": "Fun", "parent_id": None},
+    {"topic_id": "fun-books", "title": "Books", "parent_id": "fun"},
+    {"topic_id": "fun-movies", "title": "Movies", "parent_id": "fun"},
+]
+
+
+def _load_topics_raw():
+    data = _load("topics.json", None)
+    if not data or not data.get("topics"):
+        data = {"topics": DEFAULT_TOPICS}
+        try:
+            _save("topics.json", data)
+        except OSError:
+            pass
+    return data.get("topics", [])
+
+
+def _topic_tree():
+    raw = _load_topics_raw()
+    by_id = {t["topic_id"]: t for t in raw if t.get("topic_id")}
+    out = []
+    for node in raw:
+        tid = node.get("topic_id")
+        if not tid:
+            continue
+        path = []
+        seen = set()
+        current = node
+        while current and current.get("topic_id") and current["topic_id"] not in seen:
+            seen.add(current["topic_id"])
+            path.append({"topic_id": current["topic_id"], "title": current.get("title", "")})
+            parent = current.get("parent_id")
+            current = by_id.get(parent) if parent else None
+        path.reverse()
+        item = dict(node)
+        item["path"] = path or [{"topic_id": tid, "title": node.get("title", "")}]
+        item["depth"] = max(0, len(item["path"]) - 1)
+        out.append(item)
+    return out
+
+
+def _decorate_memo(memo, topics):
+    item = dict(memo)
+    item.setdefault("category", "memo")
+    item.setdefault("pinned", False)
+    item.setdefault("done", False)
+    item.setdefault("paused", False)
+    item.setdefault("updated_at", item.get("created_at") or item.get("created") or "")
+    item.setdefault("created_at", item.get("created") or item["updated_at"])
+    if item.get("topic_id"):
+        topic = next((t for t in topics if t["topic_id"] == item["topic_id"]), None)
+        item["topic_path"] = " / ".join(part["title"] for part in topic["path"]) if topic else item.get("topic_path", "")
+    return item
+
+
+# ── due items + desktop alarm ──────────────────────────────────────────────
+def _now_str():
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
+
+
+def due_items(now=None):
+    now_s = (now or datetime.now()).strftime("%Y-%m-%d %H:%M")
+    due = []
+    with _lock:
+        for r in _load("reminders.json", {"reminders": []}).get("reminders", []):
+            if not r.get("fired") and r.get("when", "9999") <= now_s:
+                due.append({"kind": "reminder", "id": r.get("id"),
+                            "text": r.get("text", ""), "when": r.get("when", "")})
+        for m in _load_memos():
+            if m.get("paused"):
+                continue
+            if m.get("done") and not m.get("recurrence"):
+                continue
+            if not m.get("remind_at") or m.get("remind_status") == "done":
+                continue
+            if m["remind_at"] <= now_s:
+                due.append({"kind": "memo", "id": m.get("id"),
+                            "text": m.get("title", ""), "when": m["remind_at"]})
+    return due
+
+
+def fire_item(kind, item_id, now=None):
+    now = now or datetime.now()
+    now_s = now.strftime("%Y-%m-%d %H:%M")
+    with _lock:
+        if kind == "reminder":
+            data = _load("reminders.json", {"reminders": []})
+            for r in data["reminders"]:
+                if str(r.get("id")) == str(item_id):
+                    r["fired"] = True
+            _save("reminders.json", data)
+        elif kind == "memo":
+            memos = _load_memos()
+            for m in memos:
+                if str(m.get("id")) != str(item_id):
+                    continue
+                if m.get("recurrence") and m.get("done"):
+                    m["done"] = False
+                    m.pop("completed_at", None)
+                m["last_fired_at"] = now_s
+                m["remind_status"] = "done"
+                if m.get("recurrence"):
+                    start = m.get("repeat_start_at", m.get("remind_at"))
+                    try:
+                        m["remind_at"] = next_occurrence(start, m["recurrence"], now).strftime("%Y-%m-%d %H:%M")
+                        m["remind_status"] = "pending"
+                    except ValueError:
+                        pass
+                m["updated_at"] = now_s
+            _save_memos(memos)
+    return True
+
+
+def fire_due(now=None):
+    fired = due_items(now)
+    for item in fired:
+        fire_item(item["kind"], item["id"], now)
+    return fired
+
+
+def _notify(title, text):
+    if os.environ.get("CALENDAR_NO_NOTIFY"):
+        return
+    try:
+        if sys.platform == "darwin":
+            script = "on run argv\n display notification (item 2 of argv) with title (item 1 of argv)\nend run"
+            subprocess.Popen(["osascript", "-e", script, title, text],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            sound = "/System/Library/Sounds/Glass.aiff"
+            if os.path.exists(sound):
+                subprocess.Popen(["afplay", sound],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif sys.platform.startswith("win"):
+            import winsound
+            winsound.MessageBeep()
+            ps = ("[System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms') | Out-Null; "
+                  "[System.Windows.Forms.MessageBox]::Show($args[0], $args[1])")
+            subprocess.Popen(["powershell", "-NoProfile", "-Command", ps, text, title],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(["notify-send", title, text],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def run_watch(interval=30):
+    print(f"calendar --watch: checking every {interval}s (Ctrl+C to stop)")
+    try:
+        while True:
+            for item in fire_due():
+                label = "⏰ reminder" if item["kind"] == "reminder" else "📝 memo"
+                line = f"{label} {item['when']} {item['text']}"
+                print("\a" + line, flush=True)
+                _notify("Calendar", f"{item['when']} {item['text']}")
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\nbye")
 
 
 def rem_set(args):
@@ -325,22 +743,34 @@ TOOLS = {
         },
     },
     "memo": {
-        "description": "Add / list / toggle-done / delete memos. Local JSON storage.",
+        "description": "Local memos: add / list / update / delete / pin / done / pause, "
+                       "with optional timed and repeating reminders. Nothing leaves the machine.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["add", "list", "done", "delete"]},
+                "action": {"type": "string",
+                           "enum": ["add", "list", "update", "delete", "toggle_pin",
+                                    "toggle_done", "toggle_pause", "done"]},
+                "memo_id": {"type": "string", "description": "memo id for update/delete/toggles"},
+                "id": {"type": "string", "description": "legacy alias for memo_id"},
                 "title": {"type": "string"},
                 "content": {"type": "string"},
+                "outcome": {"type": "string"},
+                "category": {"type": "string", "enum": ["memo", "dev"]},
                 "tag": {"type": "string"},
-                "id": {"type": "integer"},
+                "topic_id": {"type": "string"},
+                "remind_at": {"type": "string",
+                              "description": "HH:MM (today, or tomorrow if passed) or YYYY-MM-DD HH:MM"},
+                "recurrence": {"type": "object",
+                               "description": "{frequency:'once'|'daily'|'weekly'|'monthly'|'yearly', "
+                                              "weekdays:[0-6] for weekly, day:1-31, month:1-12}"},
             },
             "required": ["action"],
         },
     },
     "reminder": {
-        "description": "Set / list / delete timed reminders. Open the glass-calendar "
-                       "page (--serve) and due reminders pop up.",
+        "description": "Set / list / delete timed reminders. Due reminders pop up on the "
+                       "glass-calendar page, or ring on the desktop with --watch.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -362,8 +792,22 @@ def call_tool(name, args):
         return {"add": cal_add, "list": cal_list, "month": cal_month,
                 "delete": cal_delete}[args.get("action", "list")](args)
     if name == "memo":
-        return {"add": memo_add, "list": memo_list, "done": memo_done,
-                "delete": memo_delete}[args.get("action", "list")](args)
+        action = args.get("action", "list")
+        if action == "add":
+            return memo_add(args)
+        if action == "list":
+            return memo_list(args)
+        if action == "update":
+            return memo_update(args)
+        if action == "delete":
+            return memo_delete(args)
+        if action == "toggle_pin":
+            return memo_set_state(args, "pinned")
+        if action in ("toggle_done", "done"):
+            return memo_set_state(args, "done")
+        if action == "toggle_pause":
+            return memo_set_state(args, "paused")
+        raise ValueError(f"unknown memo action: {action}")
     if name == "reminder":
         return {"set": rem_set, "due": rem_due, "list": rem_list,
                 "delete": rem_delete}[args.get("action", "list")](args)
@@ -414,60 +858,159 @@ def run_mcp():
                    "error": {"code": -32601, "message": f"unknown method {method}"}})
 
 
-# ── serve mode: local page + data + fire-back ──────────────────────────────
-HTML_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "glass-calendar.html")
+# ── serve mode: local pages + data + fire-back ─────────────────────────────
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_FILES = {
+    "glass-calendar.html": "text/html; charset=utf-8",
+    "memo.html": "text/html; charset=utf-8",
+    "memo-workspace.js": "application/javascript; charset=utf-8",
+    "memo-workspace.css": "text/css; charset=utf-8",
+    "memo-page.css": "text/css; charset=utf-8",
+    "memo-app.js": "application/javascript; charset=utf-8",
+    "entry-editor.css": "text/css; charset=utf-8",
+    "entry-editor-stationery.css": "text/css; charset=utf-8",
+    "topic-tree-picker.css": "text/css; charset=utf-8",
+    "topic-tree-picker.js": "application/javascript; charset=utf-8",
+    "background.jpg": "image/jpeg",
+}
 
 
 def _serve_app(port):
     import http.server
 
     class Handler(http.server.BaseHTTPRequestHandler):
-        def _json(self, obj, code=200):
-            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        def _send(self, body, content_type, code=200):
             self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
-        def _html(self):
-            with open(HTML_FILE, "rb") as f:
-                body = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+        def _json(self, obj, code=200):
+            self._send(json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+                       "application/json; charset=utf-8", code)
+
+        def _file(self, name, content_type):
+            path = os.path.join(BASE_DIR, name)
+            if not os.path.isfile(path):
+                return self._json({"error": "not found"}, 404)
+            with open(path, "rb") as f:
+                self._send(f.read(), content_type)
+
+        def _static(self, name):
+            if name in STATIC_FILES:
+                return self._file(name, STATIC_FILES[name])
+            if name.startswith("assets/") and ".." not in name:
+                return self._file(name, "image/png")
+            return self._json({"error": "not found"}, 404)
+
+        def _body(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n).decode("utf-8") if n else "{}"
+            return json.loads(raw or "{}")
+
+        def _memo_json(self, memo):
+            return _decorate_memo(memo, _topic_tree())
 
         def do_GET(self):
-            if self.path in ("/", "/index.html", "/glass-calendar.html"):
-                return self._html()
-            if self.path == "/calendar.json":
+            parsed = urlsplit(self.path)
+            path = parsed.path
+            if path in ("/", "/index.html", "/glass-calendar.html"):
+                return self._file("glass-calendar.html", "text/html; charset=utf-8")
+            if path in ("/memo", "/memo.html"):
+                return self._file("memo.html", "text/html; charset=utf-8")
+            if path == "/api/memos":
+                query = parse_qs(parsed.query)
+                category = (query.get("category") or [""])[0]
+                memos = _load_memos()
+                if category:
+                    memos = [m for m in memos if (m.get("category") or "memo") == category]
+                topics = _topic_tree()
+                return self._json({"ok": True, "memos": [_decorate_memo(m, topics) for m in memos]})
+            if path == "/memos.json":
+                topics = _topic_tree()
+                return self._json({"memos": [_decorate_memo(m, topics) for m in _load_memos()]})
+            if path == "/api/topics":
+                return self._json({"ok": True, "topics": _topic_tree()})
+            if path == "/topics.json":
+                return self._json({"topics": _topic_tree()})
+            if path == "/api/due":
+                return self._json({"ok": True, "items": due_items()})
+            if path == "/calendar.json":
                 with _lock:
                     return self._json(_load("calendar.json", {"days": {}}))
-            if self.path == "/reminders.json":
+            if path == "/reminders.json":
                 with _lock:
                     return self._json(_load("reminders.json", {"reminders": []}))
-            if self.path == "/memos.json":
-                with _lock:
-                    return self._json(_load("memos.json", {"memos": []}))
+            if path.startswith("/") and ".." not in path:
+                return self._static(path.lstrip("/"))
             self._json({"error": "not found"}, 404)
 
         def do_POST(self):
-            if self.path == "/api/fire":
-                try:
-                    n = int(self.headers.get("Content-Length") or 0)
-                    body = json.loads(self.rfile.read(n).decode("utf-8"))
-                    rid = body.get("id")
+            path = urlsplit(self.path).path
+            try:
+                if path == "/api/memos":
+                    memo = _memo_from_payload(self._body())
                     with _lock:
-                        data = _load("reminders.json", {"reminders": []})
-                        for r in data["reminders"]:
-                            if r["id"] == rid:
-                                r["fired"] = True
-                        _save("reminders.json", data)
+                        memos = _load_memos()
+                        memos.append(memo)
+                        _save_memos(memos)
+                    return self._json({"ok": True, "memo": self._memo_json(memo)})
+                if path == "/api/fire":
+                    body = self._body()
+                    fire_item(body.get("kind", "reminder"), body.get("id"))
                     return self._json({"ok": True})
+            except Exception as e:
+                return self._json({"ok": False, "error": str(e)}, 400)
+            self._json({"error": "not found"}, 404)
+
+        def do_PUT(self):
+            path = urlsplit(self.path).path
+            if path.startswith("/api/memos/"):
+                memo_id = path.rsplit("/", 1)[-1]
+                try:
+                    body = self._body()
+                    body["memo_id"] = memo_id
+                    memo_update(body)
+                    with _lock:
+                        memo = _find_memo(_load_memos(), memo_id)
+                    return self._json({"ok": True, "memo": self._memo_json(memo or {})})
                 except Exception as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
+            self._json({"error": "not found"}, 404)
+
+        def do_PATCH(self):
+            path = urlsplit(self.path).path
+            if path.startswith("/api/memos/"):
+                memo_id = path.rsplit("/", 1)[-1]
+                try:
+                    body = self._body()
+                    with _lock:
+                        memos = _load_memos()
+                        memo = _find_memo(memos, memo_id)
+                        if not memo:
+                            raise ValueError(f"memo {memo_id} not found")
+                        if "done" in body:
+                            _memo_set_done(memo, bool(body["done"]))
+                        elif "paused" in body:
+                            _memo_set_paused(memo, bool(body["paused"]))
+                        else:
+                            memo["pinned"] = not bool(memo.get("pinned"))
+                        memo["updated_at"] = _now_str()
+                        _save_memos(memos)
+                    return self._json({"ok": True, "memo": self._memo_json(memo)})
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+            self._json({"error": "not found"}, 404)
+
+        def do_DELETE(self):
+            path = urlsplit(self.path).path
+            if path.startswith("/api/memos/"):
+                memo_id = path.rsplit("/", 1)[-1]
+                with _lock:
+                    memos = [m for m in _load_memos() if str(m.get("id")) != str(memo_id)]
+                    _save_memos(memos)
+                return self._json({"ok": True})
             self._json({"error": "not found"}, 404)
 
         def log_message(self, *a):
@@ -475,8 +1018,9 @@ def _serve_app(port):
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
     url = f"http://127.0.0.1:{port}/"
-    print(f"calendar glass page -> {url}  (Ctrl+C to quit)")
-    threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    print(f"calendar -> {url}  |  memo -> {url}memo.html  (Ctrl+C to quit)")
+    if not os.environ.get("CALENDAR_NO_BROWSER"):
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -492,6 +1036,12 @@ if __name__ == "__main__":
             if a.startswith("--port="):
                 port = int(a.split("=", 1)[1])
         _serve_app(port)
+    elif "--watch" in args:
+        interval = 30
+        for a in args:
+            if a.startswith("--interval="):
+                interval = max(5, int(a.split("=", 1)[1]))
+        run_watch(interval)
     elif "--version" in args:
         print(VERSION)
     else:
